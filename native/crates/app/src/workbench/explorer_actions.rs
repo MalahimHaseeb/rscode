@@ -1340,6 +1340,13 @@ impl Workbench {
             .id("explorer-empty-area")
             .flex_1()
             .when(whole_list_targeted, |area| area.bg(self.color("list.dropBackground")))
+            .on_mouse_down(MouseButton::Left, cx.listener(|workbench, _: &MouseDownEvent, window, cx| {
+                if let Some(tree) = workbench.folder.as_mut() {
+                    tree.context_menu_select(None);
+                }
+                window.focus(&workbench.explorer.focus.clone(), cx);
+                cx.notify();
+            }))
             .on_drag_move(cx.listener(|workbench, event: &DragMoveEvent<DraggedItems>, window, cx| {
                 if event.bounds.contains(&event.event.position) {
                     let items = event.drag(cx).clone();
