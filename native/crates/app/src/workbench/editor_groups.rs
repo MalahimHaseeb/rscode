@@ -3,7 +3,7 @@
 //! The active group draws as the editor always did; another group draws through the same code while it is
 //! swapped in as the active one (`with_group`), with its focus, widgets and pointer input left out.
 
-use std::cell::Cell;
+use std::cell::{Cell, RefCell};
 use std::collections::HashMap;
 use std::path::PathBuf;
 use std::rc::Rc;
@@ -17,11 +17,12 @@ use serde_json::{Value, json};
 use super::Workbench;
 use super::explorer_actions::DraggedItems;
 use crate::editor::minimap::MinimapLayoutInfo;
+use super::extension_editor::EXTENSION_EDITOR_SCHEME;
 use super::search_editor_view::SEARCH_EDITOR_SCHEME;
 use super::webview_panels::WEBVIEW_PANEL_SCHEME;
 use crate::commands::Outcome;
-use crate::editor::{MODAL_GROUP, is_panel_group};
-use crate::editor_grid::{Direction, EditorGrid, GridSash, GroupLayout, Orientation, SashId, SplitSizing};
+use crate::editor::{EditorGroup, MODAL_GROUP, is_panel_group};
+use crate::editor_grid::{Direction, EditorGrid, GridSash, GroupLayout, Orientation, SashId, SerializedNode, SplitSizing, orthogonal};
 use crate::split_view::SashState;
 use super::transition::{Transition, ease_out, next_frame};
 
@@ -32,6 +33,32 @@ struct GroupView {
     text_area_left: Rc<Cell<f32>>,
     text_area_bounds: Rc<Cell<Bounds<f32>>>,
     minimap_info: Option<(MinimapLayoutInfo, f64)>,
+}
+
+/// The group and optional tab position selected by an Explorer drop. Its id survives changes to grid order.
+#[derive(Clone)]
+pub(super) struct DropDestination {
+    group: u32,
+    tab: Option<DropTabPlacement>,
+}
+
+#[derive(Clone)]
+struct DropTabPlacement {
+    index: usize,
+    offset: usize,
+    placed: Rc<RefCell<Vec<usize>>>,
+}
+
+impl DropDestination {
+    /// Insert after the preceding files that have opened. A delayed earlier file pushes the later files over.
+    fn position_tab(&self, editors: &mut EditorGroup) -> bool {
+        let (Some(tab), Some(from)) = (&self.tab, editors.active_index()) else { return false };
+        let mut placed = tab.placed.borrow_mut();
+        let earlier = placed.partition_point(|&offset| offset < tab.offset);
+        editors.move_editor(from, tab.index + earlier);
+        placed.insert(earlier, tab.offset);
+        true
+    }
 }
 
 /// A tab being dragged (`DraggedEditorIdentifier`): its workbench, group and index, its file, the pointer's offset in
@@ -58,6 +85,15 @@ impl Render for DraggedTab {
     fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
         div().h(px(32.)).px(px(10.)).flex().items_center().text_size(px(13.)).text_color(self.foreground).bg(self.background).opacity(0.8).child(self.label.clone())
     }
+}
+
+/// multiRowEditorTabsControl.ts: the tab bar a tab is in. With `workbench.editor.pinnedTabsOnSeparateRow` the pinned
+/// tabs have a bar of their own (`stickyEditorTabsControl`) above the others' (`unstickyEditorTabsControl`).
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub(super) enum TabBar {
+    All,
+    Pinned,
+    Unpinned,
 }
 
 /// A terminal being dragged out of the panel (terminalTabsList.ts `TerminalTabsDragAndDrop.onDragStart`, which puts the
@@ -135,10 +171,16 @@ pub(super) struct EditorGroups {
     drop_overlay: std::cell::RefCell<Option<(gpui::ElementId, Transition<4>)>>,
     /// The tab being dragged, from the drag's start to its release (auxiliary_windows.rs `cross_window_drag`).
     pub(super) dragged_tab: Option<DraggedTab>,
+    /// multiEditorTabsControl.ts `updateDropFeedback`: the group, tab bar and index a dragged tab drops at.
+    tab_drop: Option<(u32, TabBar, usize)>,
+    /// The tab bar the dragged tab is over, by group and bar, and its bounds.
+    tab_bar_over: Option<(u32, TabBar, Bounds<Pixels>)>,
     /// Each group's tab bars' scrolling, by group and `upper` bar; read while drawing.
     pub(super) tab_scrolls: std::cell::RefCell<HashMap<(u32, bool), super::editor_view::tab_scroll::TabScroll>>,
     /// Each group's tab widths as laid out, for wrapping its tabs.
     pub(super) tab_wraps: std::cell::RefCell<HashMap<u32, super::editor_view::tab_wrap::TabWrap>>,
+    /// Each group's tab descriptions by model id, with the hash of the tabs and settings they were computed from.
+    pub(super) tab_descriptions: std::cell::RefCell<HashMap<u32, (u64, HashMap<u32, String>)>>,
     /// multiEditorTabsControl.ts `lastMouseWheelEventTime`.
     pub(super) last_tab_wheel: Cell<Option<std::time::Instant>>,
     /// The group whose title `...` opened the context menu: its button keeps `.monaco-dropdown.active` while it shows.
@@ -187,7 +229,7 @@ impl EditorGroups {
 
 /// Editors that cannot be copied into a new group (`EditorInputCapabilities.Singleton` or not serializable):
 /// a split of one of them makes an empty group.
-fn copies_into_split(scheme: &str) -> bool {
+pub(super) fn copies_into_split(scheme: &str) -> bool {
     !matches!(scheme, WEBVIEW_PANEL_SCHEME | SEARCH_EDITOR_SCHEME)
 }
 
@@ -260,6 +302,21 @@ impl Workbench {
                 workbench.move_active_editor_to(target, window, cx);
                 Outcome::done()
             });
+            // editorActions.ts `AbstractCreateEditorGroupAction`: an empty group beside the active one, activated. It
+            // takes the focus from the editor part or from nowhere; a focused list or tree keeps it, to pick what
+            // opens in the new group.
+            self.commands.register(format!("workbench.action.newGroup{name}"), move |workbench, _, window, cx| {
+                workbench.leave_panel_group();
+                let focus_new_group = workbench.focus_is_in_editor_part_or_nowhere(window, cx);
+                let group = workbench.add_group_beside(direction);
+                if focus_new_group {
+                    workbench.focus_group(group, window, cx);
+                } else {
+                    workbench.activate_group(group);
+                    workbench.editors_changed(cx);
+                }
+                Outcome::done()
+            });
         }
         for (name, direction) in [("Left", Direction::Left), ("Right", Direction::Right), ("Up", Direction::Up), ("Down", Direction::Down)] {
             self.commands.register(format!("workbench.action.moveActiveEditorGroup{name}"), move |workbench, _, _, cx| {
@@ -307,6 +364,7 @@ impl Workbench {
                 Outcome::done()
             });
         }
+        self.commands.register("workbench.action.closeAllGroups", |workbench, _, window, cx| workbench.close_all_groups(window, cx));
         self.commands.register("workbench.action.closeGroup", |workbench, _, window, cx| {
             workbench.leave_panel_group();
             workbench.close_group(workbench.editors.id, window, cx);
@@ -346,6 +404,11 @@ impl Workbench {
                 Outcome::done()
             });
         }
+        // editorCommands.ts `registerEditorGroupsLayoutCommands`.
+        for id in ["layoutEditorGroups", "vscode.setEditorLayout"] {
+            self.commands.register(id, |workbench, args, window, cx| workbench.apply_editor_layout_argument(args.first(), window, cx));
+        }
+        self.commands.register("vscode.getEditorLayout", |workbench, _, _, _| Outcome::Ready(Ok(workbench.editor_layout())));
         self.commands.register("workbench.action.toggleEditorGroupLayout", |workbench, _, _, cx| {
             workbench.leave_panel_group();
             if let Some(grid) = workbench.editor_groups.grid.as_mut() {
@@ -488,12 +551,16 @@ impl Workbench {
 
     /// editorCommands.ts `splitEditor`: a new group beside the active one with a copy of its active editor, focused.
     pub(super) fn split_editor(&mut self, direction: Direction, window: &mut Window, cx: &mut Context<Self>) {
-        let copy = self.editors.active_tab().is_some_and(|tab| copies_into_split(&tab.document().scheme));
+        let copy = self.editors.active_tab().is_some_and(|tab| {
+            let scheme = &tab.document().scheme;
+            // ExtensionsInput is a Singleton for Split Editor, not the explicit copy-to-group command.
+            scheme != EXTENSION_EDITOR_SCHEME && copies_into_split(scheme)
+        });
         let source = self.editors.id;
         let source_tab = self.editors.active_tab().map(|tab| tab.model_id);
         let group = self.editors.add_group(copy);
         if let (Some(source_tab), Some(copy_tab)) = (source_tab, self.editors.group_tabs(group).0.first().map(|tab| tab.model_id)) {
-            self.copy_custom_text_editor(source_tab, copy_tab);
+            self.copy_custom_text_editor(source_tab, copy_tab, cx);
         }
         self.add_to_grid(source, direction, group);
         self.focus_group(group, window, cx);
@@ -502,7 +569,13 @@ impl Workbench {
 
     /// editorActions.ts `CloseEditorsInOtherGroupsAction`: each group closes all its editors in turn (a save prompt
     /// waits), then `keep` has the focus again.
-    pub(super) fn close_editors_in_groups(&mut self, mut groups: Vec<u32>, keep: u32, window: &mut Window, cx: &mut Context<Self>) -> Outcome {
+    pub(super) fn close_editors_in_groups(&mut self, groups: Vec<u32>, keep: u32, window: &mut Window, cx: &mut Context<Self>) -> Outcome {
+        self.close_all_in_groups(groups, keep, true, window, cx)
+    }
+
+    /// Each group's `closeAllEditors({ excludeSticky })` in turn (a save prompt waits), from the last of `groups`;
+    /// then `keep` has the focus again.
+    fn close_all_in_groups(&mut self, mut groups: Vec<u32>, keep: u32, exclude_sticky: bool, window: &mut Window, cx: &mut Context<Self>) -> Outcome {
         let Some(group) = groups.pop() else {
             // An emptied group may have closed (`workbench.editor.closeEmptyGroups`).
             if self.groups_in_grid_order().contains(&keep) {
@@ -511,17 +584,17 @@ impl Workbench {
             return Outcome::done();
         };
         if !self.groups_in_grid_order().contains(&group) {
-            return self.close_editors_in_groups(groups, keep, window, cx);
+            return self.close_all_in_groups(groups, keep, exclude_sticky, window, cx);
         }
         self.focus_group(group, window, cx);
-        // `closeAllEditors({ excludeSticky: true })`.
-        match self.close_editors((self.editors.sticky_count()..self.editors.editors.len()).collect(), window, cx) {
-            Outcome::Ready(_) => self.close_editors_in_groups(groups, keep, window, cx),
+        let first = if exclude_sticky { self.editors.sticky_count() } else { 0 };
+        match self.close_editors((first..self.editors.editors.len()).collect(), window, cx) {
+            Outcome::Ready(_) => self.close_all_in_groups(groups, keep, exclude_sticky, window, cx),
             Outcome::Pending(closing) => {
                 let (sender, receiver) = futures::channel::oneshot::channel();
                 cx.spawn_in(window, async move |workbench, cx| {
                     let _ = closing.await;
-                    let next = workbench.update_in(cx, |workbench, window, cx| workbench.close_editors_in_groups(groups, keep, window, cx));
+                    let next = workbench.update_in(cx, |workbench, window, cx| workbench.close_all_in_groups(groups, keep, exclude_sticky, window, cx));
                     if let Ok(Outcome::Pending(next)) = next {
                         let _ = next.await;
                     }
@@ -531,6 +604,46 @@ impl Workbench {
                 Outcome::Pending(receiver)
             }
         }
+    }
+
+    /// editorActions.ts `CloseAllEditorGroupsAction`: every group closes all its editors, sticky ones included, from
+    /// the last in grid order so the first group stays; then each group left empty is removed (the main part keeps
+    /// one).
+    fn close_all_groups(&mut self, window: &mut Window, cx: &mut Context<Self>) -> Outcome {
+        self.leave_panel_group();
+        let groups = self.groups_in_grid_order();
+        let keep = groups[0];
+        match self.close_all_in_groups(groups, keep, false, window, cx) {
+            Outcome::Ready(_) => {
+                self.remove_empty_groups(window, cx);
+                Outcome::done()
+            }
+            Outcome::Pending(closing) => {
+                let (sender, receiver) = futures::channel::oneshot::channel();
+                cx.spawn_in(window, async move |workbench, cx| {
+                    let _ = closing.await;
+                    let _ = workbench.update_in(cx, |workbench, window, cx| workbench.remove_empty_groups(window, cx));
+                    let _ = sender.send(Ok(Value::Null));
+                })
+                .detach();
+                Outcome::Pending(receiver)
+            }
+        }
+    }
+
+    /// `removeGroup` of every empty group; the main part keeps its last one.
+    fn remove_empty_groups(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        for group in self.groups_in_grid_order() {
+            let empty = self.editors.group_tabs(group).0.is_empty();
+            let removable = match self.part_of_group(group) {
+                Some(MAIN_PART) => self.part_groups(MAIN_PART).len() > 1,
+                _ => true,
+            };
+            if empty && removable {
+                self.remove_group(group);
+            }
+        }
+        self.focus_group(self.editors.id, window, cx);
     }
 
     /// `addGroup` without an editor, beside the active group; answers the new group.
@@ -558,7 +671,7 @@ impl Workbench {
         let target = match self.groups_in_grid_order().get(column as usize) {
             Some(&group) if column >= 0 => group,
             _ => {
-                let has_opening = |workbench: &Self, group: u32| opening.is_some_and(|(scheme, path)| workbench.editors.group_tabs(group).0.iter().any(|editor| editor.document().is(scheme, path)));
+                let has_opening = |workbench: &Self, group: u32| opening.is_some_and(|(scheme, path)| workbench.editors.group_tabs(group).0.iter().any(|editor| editor.document().matches_tab_resource(scheme, path)));
                 let side = self.group_in_direction(direction).filter(|group| !self.editors.locked.contains(group) || has_opening(self, *group));
                 side.unwrap_or_else(|| self.add_group_beside(direction))
             }
@@ -615,7 +728,8 @@ impl Workbench {
         self.activate_group(group);
         self.editors_changed(cx);
         // editorGroupView.ts `focus` focuses the active pane: a webview editor focuses its webview.
-        let webview = self.editors.active().and_then(|editor| self.webview_panels.panels.iter().find(|panel| panel.shows(editor)));
+        // A media diff's active editor is its hidden text editor, which no preview shows over.
+        let webview = self.editors.active().and_then(|editor| self.webview_panels.panels.iter().find(|panel| panel.shows(editor))).or_else(|| self.active_media_panel());
         match webview.map(|panel| panel.handle.clone()) {
             Some(handle) => self.focus_webview_panel(&handle, window, cx),
             None => self.focus_editor_in_its_window(window, cx),
@@ -703,7 +817,7 @@ impl Workbench {
 
     /// editorCommands.ts `moveActiveEditorToGroup`: the editor leaves its group, the target shows and focuses it,
     /// and the source closes once empty when `workbench.editor.closeEmptyGroups` is on.
-    fn move_active_editor_to(&mut self, target: u32, window: &mut Window, cx: &mut Context<Self>) {
+    pub(super) fn move_active_editor_to(&mut self, target: u32, window: &mut Window, cx: &mut Context<Self>) {
         let source = self.editors.id;
         let Some(index) = self.editors.active_index().filter(|_| target != source) else { return };
         let editor = self.editors.take_editor(index);
@@ -813,6 +927,8 @@ impl Workbench {
     /// editorPart.ts `applyLayout`: the groups take the new layout in grid order; the editors of groups left
     /// without a place move to the last group.
     pub(super) fn apply_editor_layout(&mut self, orientation: Orientation, groups: &[GroupLayout], window: &mut Window, cx: &mut Context<Self>) {
+        // `shouldRestoreFocus`: the active group has the focus again when the editor part had it or nothing did.
+        let restore_focus = self.focus_is_in_editor_part_or_nowhere(window, cx);
         let bounds = self.editor_groups.part_bounds.get();
         let active = self.editors.id;
         let mut grid = self.editor_groups.grid.take().unwrap_or_else(|| EditorGrid::new(active, bounds.size.width, bounds.size.height));
@@ -833,7 +949,49 @@ impl Workbench {
             self.editor_groups.grid = None;
         }
         let focus = if order.contains(&active) { active } else { last };
-        self.focus_group(focus, window, cx);
+        if restore_focus {
+            self.focus_group(focus, window, cx);
+        } else {
+            self.activate_group(focus);
+            self.editors_changed(cx);
+        }
+    }
+
+    /// editorCommands.ts `applyEditorLayout`, the `EditorGroupLayout` an extension or a keybinding passes: anything
+    /// but an object is ignored. editorPart.ts `toGridViewOrientation`: 0 is a row of groups and any other number a
+    /// column; without a number a grid in two dimensions keeps its orientation and a row or a column turns into the
+    /// other (microsoft/vscode#52975).
+    fn apply_editor_layout_argument(&mut self, layout: Option<&Value>, window: &mut Window, cx: &mut Context<Self>) -> Outcome {
+        let Some(layout) = layout.filter(|layout| layout.is_object()) else { return Outcome::done() };
+        // `countGroups` walks `layout.groups`.
+        let Some(groups) = layout["groups"].as_array() else { return Outcome::error("groups is not iterable") };
+        self.leave_panel_group();
+        let orientation = match layout["orientation"].as_f64() {
+            Some(orientation) if orientation == 0. => Orientation::Horizontal,
+            Some(_) => Orientation::Vertical,
+            None => self.with_editor_grid(|grid| if grid.is_two_dimensional() { grid.orientation() } else { orthogonal(grid.orientation()) }),
+        };
+        self.apply_editor_layout(orientation, &super::named_layouts::group_layouts(groups), window, cx);
+        Outcome::done()
+    }
+
+    /// editorPart.ts `getLayout`: the grid of the active part as an `EditorGroupLayout`, each `size` the group's or
+    /// the branch's along its row or column (`ISerializedNode.size`).
+    fn editor_layout(&self) -> Value {
+        let (SerializedNode::Branch { children, .. }, orientation, ..) = self.with_editor_grid(EditorGrid::serialize) else { unreachable!("the root is a branch") };
+        let orientation = if orientation == Orientation::Vertical { 1 } else { 0 };
+        json!({ "orientation": orientation, "groups": children.iter().map(group_layout_argument).collect::<Vec<_>>() })
+    }
+
+    /// The grid of the active part. A group alone has none: it reads as the grid it would start.
+    fn with_editor_grid<R>(&self, read: impl FnOnce(&EditorGrid) -> R) -> R {
+        match self.editor_groups.grid.as_ref() {
+            Some(grid) => read(grid),
+            None => {
+                let bounds = self.editor_groups.part_bounds.get();
+                read(&EditorGrid::new(self.editor_group_id(), bounds.size.width, bounds.size.height))
+            }
+        }
     }
 
     /// layout.ts `hasMoreThanOneColumn` unless a group is maximized.
@@ -914,10 +1072,10 @@ impl Workbench {
                     .child(watermark)
                     .children(toolbar)
                     .on_mouse_down(MouseButton::Right, cx.listener(move |workbench, event: &MouseDownEvent, window, cx| workbench.show_empty_group_context_menu(group, event.position, window, cx)));
-                return card.flex().flex_col().child(self.group_drop_area(group, empty, cx)).children(strokes);
+                return card.flex().flex_col().child(self.group_drop_area(group, empty, window, cx)).children(strokes);
             }
             let body = if group == self.editors.id { self.editor_group_body(window, cx) } else { self.inactive_group_body(group, window, cx) };
-            let area = self.group_drop_area(group, div().flex_1().min_h_0().relative().flex().flex_col().child(body), cx);
+            let area = self.group_drop_area(group, div().flex_1().min_h_0().relative().flex().flex_col().child(body), window, cx);
             return card.flex().flex_col().child(area).when(floating, |card| card.child(self.part_top_border()));
         };
         let size = self.editor_groups.part_bounds.get().size;
@@ -938,7 +1096,7 @@ impl Workbench {
             // editorgroupview.css: an empty group is dimmed unless it is the part's active one.
             let dimmed = group != active && self.editors.group_tabs(group).0.is_empty();
             let area = div().absolute().left(px(rect.x)).top(px(rect.y)).w(px(rect.width)).h(px(rect.height)).overflow_hidden().flex().flex_col().when(dimmed, |area| area.opacity(0.5)).child(body);
-            groups.push(self.group_drop_area(group, area, cx));
+            groups.push(self.group_drop_area(group, area, window, cx));
         }
         // splitview.css: the separator is the 1px `::before` at the start of the view after the sash.
         let separators = sashes.iter().map(|sash| {
@@ -1054,20 +1212,40 @@ impl Workbench {
 
     /// multieditortabscontrol.ts: a tab drags to another place in its group, another group's tabs, or a group's
     /// drop area; over a tab the `tab.dragAndDropBorder` line marks where it goes.
-    /// A tab of `group` (a tab strip's, or an Open Editors row): dragged, and the drop before it.
-    pub(super) fn tab_drag_and_drop(&self, tab: Stateful<Div>, group: u32, index: usize, cx: &mut Context<Self>) -> Stateful<Div> {
+    /// A tab of `group` in its tab bar `bar`: dragged, and the drop before it, or after it on its right half.
+    pub(super) fn tab_drag_and_drop(&self, tab: Stateful<Div>, group: u32, bar: TabBar, index: usize, cx: &mut Context<Self>) -> Stateful<Div> {
         let dragged = self.dragged_tab(group, index, cx);
-        let border = self.theme.color("tab.dragAndDropBorder").unwrap_or(self.foreground_or("tab.activeForeground"));
         let workbench = cx.entity().downgrade();
+        let border = self.tab_drop_border();
+        let drop_before = self.tab_drop_at(group, bar, cx) == Some(index);
         tab.on_drag(dragged, move |dragged, offset, _, cx| {
             let dragged = DraggedTab { offset, ..dragged.clone() };
-            let _ = workbench.update(cx, |workbench, _| workbench.editor_groups.dragged_tab = Some(dragged.clone()));
+            let _ = workbench.update(cx, |workbench, _| {
+                workbench.editor_groups.dragged_tab = Some(dragged.clone());
+                workbench.editor_groups.tab_drop = None;
+            });
             cx.new(|_| dragged)
         })
-            .drag_over::<DraggedTab>(move |style, _, _, _| style.border_l_2().border_color(border))
+            .when(drop_before, |tab| tab.border_l_2().border_color(border))
+            // `getTabDragOverLocation`: the right half of a tab drops after it; past the last tab in its bar
+            // (`isDropAfterLastTabTarget`) the drop goes after the last tab.
+            .on_drag_move::<DraggedTab>(cx.listener(move |workbench, event: &DragMoveEvent<DraggedTab>, _, cx| {
+                let (bounds, position) = (event.bounds, event.event.position);
+                let in_bar = || workbench.editor_groups.tab_bar_over.is_some_and(|(over, over_bar, bar_bounds)| (over, over_bar) == (group, bar) && bar_bounds.contains(&position));
+                let past_last = || position.x > bounds.right() && position.y >= bounds.top() && position.y <= bounds.bottom() && in_bar() && index + 1 == workbench.tab_bar_end(group, bar);
+                if !bounds.contains(&position) && !past_last() {
+                    return;
+                }
+                let at = if position.x > bounds.left() + bounds.size.width / 2. { index + 1 } else { index };
+                workbench.set_tab_drop(Some((group, bar, at)), cx);
+            }))
             .on_drop(cx.listener(move |workbench, dragged: &DraggedTab, window, cx| {
-                workbench.editor_groups.drop_target = None;
-                workbench.move_dragged_tab(dragged, group, Some(index), window, cx);
+                let at = workbench.tab_drop_slot(group, bar).unwrap_or(index);
+                workbench.drop_tab_in_bar(dragged, group, bar, at, window, cx);
+            }))
+            .drag_over::<DraggedItems>(move |style, _, _, _| style.border_l_2().border_color(border))
+            .on_drop(cx.listener(move |workbench, items: &DraggedItems, window, cx| {
+                workbench.drop_explorer_items_on_tabs(items, group, index, window, cx);
             }))
             .drag_over::<ExternalPaths>(move |style, _, _, _| style.border_l_2().border_color(border))
             .on_drop(cx.listener(move |workbench, paths: &ExternalPaths, window, cx| {
@@ -1076,11 +1254,83 @@ impl Workbench {
             }))
     }
 
-    /// multiEditorTabsControl.ts: a tab dropped on the add tab button goes after the last tab.
-    pub(super) fn drop_tab_at_end(&mut self, dragged: &DraggedTab, group: u32, window: &mut Window, cx: &mut Context<Self>) {
+    /// multiEditorTabsControl.ts's tabs container: a tab dropped on a tab bar's empty space goes after its last tab,
+    /// and the bar forgets the drop feedback when the drag leaves it.
+    pub(super) fn tab_bar_drop(&self, element: Div, group: u32, bar: TabBar, cx: &mut Context<Self>) -> Div {
+        element
+            .on_drag_move::<DraggedTab>(cx.listener(move |workbench, event: &DragMoveEvent<DraggedTab>, _, cx| {
+                let state = &mut workbench.editor_groups;
+                if event.bounds.contains(&event.event.position) {
+                    state.tab_bar_over = Some((group, bar, event.bounds));
+                } else if state.tab_bar_over.is_some_and(|(over, over_bar, _)| (over, over_bar) == (group, bar)) {
+                    state.tab_bar_over = None;
+                    if state.tab_drop.is_some_and(|(over, over_bar, _)| (over, over_bar) == (group, bar)) {
+                        workbench.set_tab_drop(None, cx);
+                    }
+                }
+            }))
+            .on_drop(cx.listener(move |workbench, dragged: &DraggedTab, window, cx| workbench.drop_tab_at_end(dragged, group, bar, window, cx)))
+    }
+
+    /// The index after the last tab of `group`'s bar `bar`: its sticky count in the pinned tabs' bar.
+    fn tab_bar_end(&self, group: u32, bar: TabBar) -> usize {
+        let tabs = self.editors.group_tabs(group).0;
+        match bar {
+            TabBar::Pinned => tabs.iter().take_while(|editor| editor.sticky).count(),
+            TabBar::All | TabBar::Unpinned => tabs.len(),
+        }
+    }
+
+    /// Where a tab dragged over `group`'s tab bar `bar` drops; read while the drag lasts.
+    fn tab_drop_at(&self, group: u32, bar: TabBar, cx: &Context<Self>) -> Option<usize> {
+        self.tab_drop_slot(group, bar).filter(|_| cx.has_active_drag())
+    }
+
+    /// The drop's index in `group`'s tab bar `bar`, also in a drop handler, which runs after gpui ends the drag.
+    fn tab_drop_slot(&self, group: u32, bar: TabBar) -> Option<usize> {
+        self.editor_groups.tab_drop.filter(|(over, over_bar, _)| (*over, *over_bar) == (group, bar)).map(|(_, _, at)| at)
+    }
+
+    fn tab_drop_border(&self) -> gpui::Rgba {
+        self.theme.color("tab.dragAndDropBorder").unwrap_or(self.foreground_or("tab.activeForeground"))
+    }
+
+    /// multieditortabscontrol.css `.tab.drop-target-left::after`: the drop line after the last tab, 2px past its end,
+    /// with `z-index: 11` above the tabs, so it goes after everything the tab draws, the active tab's shoulders too.
+    pub(super) fn tab_drop_end_line(&self, group: u32, bar: TabBar, index: usize, cx: &Context<Self>) -> Option<Div> {
+        if self.tab_drop_at(group, bar, cx) != Some(index + 1) || index + 1 != self.tab_bar_end(group, bar) {
+            return None;
+        }
+        Some(div().debug_selector(|| "tab-drop-end-line".into()).absolute().top_0().h_full().w(px(2.)).right(px(-2.)).bg(self.tab_drop_border()))
+    }
+
+    fn set_tab_drop(&mut self, drop: Option<(u32, TabBar, usize)>, cx: &mut Context<Self>) {
+        if self.editor_groups.tab_drop != drop {
+            self.editor_groups.tab_drop = drop;
+            cx.notify();
+        }
+    }
+
+    /// multiEditorTabsControl.ts: a tab dropped on a tab bar's empty space or its add tab button goes after its last
+    /// tab, where the drop line shows if it does.
+    pub(super) fn drop_tab_at_end(&mut self, dragged: &DraggedTab, group: u32, bar: TabBar, window: &mut Window, cx: &mut Context<Self>) {
+        let at = self.tab_drop_slot(group, bar).unwrap_or_else(|| self.tab_bar_end(group, bar));
+        self.drop_tab_in_bar(dragged, group, bar, at, window, cx);
+    }
+
+    /// multiEditorTabsControl.ts `onDrop` in `group`'s tab bar `bar`: the tab goes to `at`, pinned in the pinned tabs'
+    /// bar (`sticky: true` at its end) and unpinned in the others' (multiRowEditorTabsControl.ts `unstickEditor`).
+    fn drop_tab_in_bar(&mut self, dragged: &DraggedTab, group: u32, bar: TabBar, at: usize, window: &mut Window, cx: &mut Context<Self>) {
         self.editor_groups.drop_target = None;
-        let count = self.with_group(group, |workbench| workbench.editors.editors.len());
-        self.move_dragged_tab(dragged, group, Some(count), window, cx);
+        self.editor_groups.tab_drop = None;
+        let moved = (bar != TabBar::All && dragged.is_from(cx.entity_id())).then(|| self.editors.group_tabs(dragged.group).0.get(dragged.index).map(|editor| editor.model_id)).flatten();
+        self.move_dragged_tab(dragged, group, Some(at), window, cx);
+        let Some(moved) = moved else { return };
+        self.with_group(group, |workbench| {
+            let Some(index) = workbench.editors.editors.iter().position(|editor| editor.model_id == moved) else { return };
+            let _ = if bar == TabBar::Pinned { workbench.editors.stick(index) } else { workbench.editors.unstick(index) };
+        });
+        self.editors_changed(cx);
     }
 
     pub(super) fn dragged_tab(&self, group: u32, index: usize, cx: &Context<Self>) -> DraggedTab {
@@ -1111,7 +1361,7 @@ impl Workbench {
     }
 
     /// The drop area of a group (below its tabs): the half it would split into, or the whole of it.
-    fn group_drop_area(&self, group: u32, body: Div, cx: &mut Context<Self>) -> Stateful<Div> {
+    fn group_drop_area(&self, group: u32, body: Div, window: &Window, cx: &mut Context<Self>) -> Stateful<Div> {
         // editorDropTarget.ts `getDropAreaOffsetHeight`: below the tabs of a group with editors.
         let title_height = match self.editors.group_tabs(group).0.is_empty() {
             true => 0.,
@@ -1131,19 +1381,31 @@ impl Workbench {
             Some(border) => fill.border_2().border_dashed().border_color(border),
             None => fill,
         };
-        let fill = match target.is_some_and(|(_, direction)| direction.is_none()) && self.drops_into_editor(group) {
+        let drop_into_text = self.drops_into_editor(group);
+        let shift_to_text = drop_into_text && window.modifiers().shift;
+        let fill = match target.is_some_and(|(_, direction)| direction.is_none()) && drop_into_text && !shift_to_text {
             true => fill.flex().items_center().justify_center().child(self.drop_into_prompt()),
             false => fill,
         };
+        // editorDropTarget.ts `DropOverlay.registerListeners`: the overlay takes drops above the minimap and
+        // scrollbars. With Shift held, Explorer drops stay with the body so the text can take them.
         let overlay = self.drop_overlay(("group-drop-overlay", group as usize).into(), rect, fill).map(|overlay| {
-            div().absolute().left_0().right_0().bottom_0().top(px(title_height)).child(overlay)
+            let area = div().id(("group-drop-overlay-area", group as usize)).absolute().left_0().right_0().bottom_0().top(px(title_height)).child(overlay);
+            Self::on_group_drop(area, group, cx)
+                .when(!shift_to_text, |area| Self::on_explorer_group_drop(area, group, cx))
         });
-        body.id(("group-drop", group as usize))
+        let body = body.id(("group-drop", group as usize));
+        Self::on_explorer_group_drop(Self::on_group_drop(body, group, cx), group, cx)
             .on_drag_move::<DraggedTab>(cx.listener(move |workbench, event: &DragMoveEvent<DraggedTab>, _, cx| {
                 workbench.drag_over_group(group, event.bounds, event.event.position, title_height, prefer_vertical, cx);
             }))
             .on_drag_move::<DraggedItems>(cx.listener(move |workbench, event: &DragMoveEvent<DraggedItems>, _, cx| {
                 workbench.drag_over_group(group, event.bounds, event.event.position, title_height, prefer_vertical, cx);
+            }))
+            .on_modifiers_changed(cx.listener(move |workbench, _: &gpui::ModifiersChangedEvent, _, cx| {
+                if drop_into_text && cx.has_active_drag() && workbench.editor_groups.drop_target.is_some_and(|(target, _)| target == group) {
+                    cx.notify();
+                }
             }))
             // editorDropTarget.ts: files from outside the window take the same drop overlay as a tab.
             .on_drag_move::<ExternalPaths>(cx.listener(move |workbench, event: &DragMoveEvent<ExternalPaths>, _, cx| {
@@ -1155,18 +1417,26 @@ impl Workbench {
                     workbench.drag_over_group(group, event.bounds, event.event.position, title_height, prefer_vertical, cx);
                 }
             }))
-            .on_drop(cx.listener(move |workbench, dragged: &DraggedTab, window, cx| {
-                let Some(target) = workbench.drop_target_group(group) else { return };
-                workbench.move_dragged_tab(dragged, target, None, window, cx);
-            }))
-            .on_drop(cx.listener(move |workbench, items: &DraggedItems, window, cx| {
-                workbench.drop_explorer_items(items.paths.clone(), group, window, cx);
-            }))
-            .on_drop(cx.listener(move |workbench, dragged: &DraggedTerminal, window, cx| workbench.drop_terminal(*dragged, group, window, cx)))
             .on_drop(cx.listener(move |workbench, paths: &ExternalPaths, window, cx| {
                 workbench.drop_external_paths(paths.paths().to_vec(), group, window, cx);
             }))
             .children(overlay)
+    }
+
+    /// A tab or a terminal dropped on `group`'s drop area or on its overlay: it goes where the overlay showed.
+    fn on_group_drop(element: Stateful<Div>, group: u32, cx: &mut Context<Self>) -> Stateful<Div> {
+        element
+            .on_drop(cx.listener(move |workbench, dragged: &DraggedTab, window, cx| {
+                let Some(target) = workbench.drop_target_group(group) else { return };
+                workbench.move_dragged_tab(dragged, target, None, window, cx);
+            }))
+            .on_drop(cx.listener(move |workbench, dragged: &DraggedTerminal, window, cx| workbench.drop_terminal(*dragged, group, window, cx)))
+    }
+
+    fn on_explorer_group_drop(element: Stateful<Div>, group: u32, cx: &mut Context<Self>) -> Stateful<Div> {
+        element.on_drop(cx.listener(move |workbench, items: &DraggedItems, window, cx| {
+            workbench.drop_explorer_items(items, group, window, cx);
+        }))
     }
 
     /// editorDropTarget.ts `enableDropIntoEditor`: `editor.dropIntoEditor.enabled` and a code editor active in the group.
@@ -1284,22 +1554,80 @@ impl Workbench {
         self.open_dropped_files(paths, target, None, window, cx);
     }
 
+    pub(super) fn clear_group_drop(&mut self) {
+        self.editor_groups.drop_target = None;
+    }
+
     /// editorDropTarget.ts `handleDrop` for an Explorer row (`DraggedItems`): the files open pinned in the group the
     /// overlay showed or its split. They come from inside the window, so they do not join the recently opened list
     /// (dnd.ts `ResourcesDropHandler` adds only dropped external files). Folders are skipped.
-    pub(super) fn drop_explorer_items(&mut self, paths: Vec<PathBuf>, group: u32, window: &mut Window, cx: &mut Context<Self>) {
-        let files: Vec<PathBuf> = paths.into_iter().filter(|path| path.is_file()).collect();
+    pub(super) fn drop_explorer_items(&mut self, items: &DraggedItems, group: u32, window: &mut Window, cx: &mut Context<Self>) {
+        let files = self.explorer_dragged_resources(items, true);
+        self.drag_files_over_text(None, false, cx);
         if files.is_empty() {
             self.editor_groups.drop_target = None;
-            return;
+            return cx.notify();
         }
         let target = self.drop_target_group(group).unwrap_or(group);
-        self.activate_group(target);
-        for path in files {
-            self.open_file_in_active_group("file", path, true, window, cx);
+        self.open_explorer_drop(files, target, None, window, cx);
+    }
+
+    /// multiEditorTabsControl.ts `onDrop`: Explorer resources open at the target editor index.
+    pub(super) fn drop_explorer_items_on_tabs(&mut self, items: &DraggedItems, group: u32, index: usize, window: &mut Window, cx: &mut Context<Self>) {
+        self.editor_groups.drop_target = None;
+        self.drag_files_over_text(None, false, cx);
+        self.open_explorer_drop(self.explorer_dragged_resources(items, true), group, Some(index), window, cx);
+    }
+
+    fn open_explorer_drop(&mut self, files: Vec<(PathBuf, crate::uri::Uri)>, group: u32, index: Option<usize>, window: &mut Window, cx: &mut Context<Self>) {
+        if files.is_empty() {
+            return cx.notify();
+        }
+        self.activate_group(group);
+        let placed = index.map(|_| Rc::new(RefCell::new(Vec::new())));
+        for (offset, (path, resource)) in files.into_iter().enumerate() {
+            let tab = index.zip(placed.as_ref()).map(|(index, placed)| DropTabPlacement { index, offset, placed: placed.clone() });
+            let destination = DropDestination { group, tab };
+            if resource.scheme == "file" && (path.to_string_lossy().ends_with(crate::search_editor::SEARCH_EDITOR_EXT) || self.custom_editor_for("file", &path).is_none()) {
+                self.open_file_in_active_group("file", path, true, window, cx);
+                destination.position_tab(&mut self.editors);
+            } else {
+                self.open_dropped_resource(resource.to_json(), destination, window, cx);
+            }
+        }
+        if index.is_some() {
+            self.editors_changed(cx);
         }
         window.focus(&self.editor_focus.clone(), cx);
         cx.notify();
+    }
+
+    /// Delayed editors use the group that received the drop even if its column or the focused group has changed.
+    pub(super) fn with_drop_destination<T>(&mut self, destination: DropDestination, options: &mut Value, cx: &mut Context<Self>, open: impl FnOnce(&mut Self, &Value, Option<u32>, &mut Context<Self>) -> Result<T, Value>) -> Result<T, Value> {
+        let group = destination.group;
+        options["position"] = if group == MODAL_GROUP && self.modal_group_open() {
+            json!(super::modal_editor_group::MODAL_GROUP_POSITION)
+        } else {
+            let column = self.groups_in_grid_order().iter().position(|&id| id == group)
+                .ok_or_else(|| exthost::main_thread::serialized_error("The drop target group was closed"))?;
+            json!(column)
+        };
+        let focused = self.editors.id;
+        let later_group = (focused != group).then_some(focused);
+        if later_group.is_some() {
+            options["preserveFocus"] = json!(true);
+        }
+        self.activate_group(group);
+        let opened = open(self, options, later_group, cx);
+        let mut changed = opened.is_ok() && self.editors.id == group && destination.position_tab(&mut self.editors);
+        if self.editors.id != focused && self.editors.group(focused).is_some() {
+            self.activate_group(focused);
+            changed = true;
+        }
+        if changed {
+            self.editors_changed(cx);
+        }
+        opened
     }
 
     /// multiEditorTabsControl.ts `onDrop` for files from outside the window: its `ResourcesDropHandler` has
@@ -1356,7 +1684,9 @@ impl Workbench {
             return self.drop_external_paths(dragged.resource.iter().cloned().collect(), target, window, cx);
         }
         if dragged.group == target {
-            self.with_group(target, |workbench| workbench.editors.move_editor(dragged.index, index.unwrap_or(usize::MAX)));
+            // multiEditorTabsControl.ts `onDrop`: a tab moved later in its group leaves its own place first.
+            let to = index.map_or(usize::MAX, |index| if dragged.index < index { index - 1 } else { index });
+            self.with_group(target, |workbench| workbench.editors.move_editor(dragged.index, to));
         } else {
             let mut editor = self.with_group(dragged.group, |workbench| workbench.editors.take_editor(dragged.index));
             // multiEditorTabsControl.ts `onDrop` opens with `sticky: false`: only a drop into the sticky range sticks it.
@@ -1512,6 +1842,14 @@ fn leaves(count: usize) -> Vec<GroupLayout> {
     (0..count).map(|_| GroupLayout { size: None, groups: Vec::new() }).collect()
 }
 
+/// editorPart.ts `serializedNodeToGroupLayoutArgument`.
+fn group_layout_argument(node: &SerializedNode) -> Value {
+    match node {
+        SerializedNode::Leaf { size, .. } => json!({ "size": size }),
+        SerializedNode::Branch { children, size } => json!({ "size": size, "groups": children.iter().map(group_layout_argument).collect::<Vec<_>>() }),
+    }
+}
+
 fn opposite(direction: Direction) -> Direction {
     match direction {
         Direction::Up => Direction::Down,
@@ -1521,6 +1859,7 @@ fn opposite(direction: Direction) -> Direction {
     }
 }
 
+mod editor_limit;
 mod locked_groups;
 mod part_state;
 

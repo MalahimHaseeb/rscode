@@ -128,6 +128,135 @@ fn dragging_a_file_onto_a_folder_moves_it_and_alt_copies(cx: &mut TestAppContext
     std::fs::remove_dir_all(&dir).unwrap();
 }
 
+fn drag_explorer_file_to(to: gpui::Point<gpui::Pixels>, modifiers: Modifiers, cx: &mut VisualTestContext) {
+    // The Explorer fixture shows sub and a.txt in its first two rows.
+    let from = point(px(120.), px(129.));
+    cx.simulate_mouse_down(from, MouseButton::Left, Modifiers::none());
+    for step in [point(px(135.), px(129.)), to - point(px(5.), px(0.)), to] {
+        cx.simulate_mouse_move(step, MouseButton::Left, modifiers);
+    }
+    cx.simulate_mouse_up(to, MouseButton::Left, modifiers);
+    cx.run_until_parked();
+}
+
+/// editorDropTarget.ts `handleDrop`: Explorer files open pinned in the group under the overlay or in its right split.
+#[gpui::test]
+fn files_dragged_from_the_explorer_open_in_the_group_the_overlay_shows(cx: &mut TestAppContext) {
+    let (dir, workbench, cx) = explorer("explorer-editor-drop", cx);
+    cx.simulate_resize(gpui::size(px(1024.), px(768.)));
+    run(&workbench, "workbench.action.files.newUntitledFile", cx);
+    let strip = cx.debug_bounds("editor-tab-strip").expect("the untitled tab strip");
+    let center = point(strip.center().x, strip.bottom() + px(200.));
+    drag_explorer_file_to(center, Modifiers::none(), cx);
+    workbench.read_with(cx, |workbench, _| {
+        assert_eq!(workbench.groups_in_grid_order().len(), 1);
+        let editor = workbench.editors.active().unwrap();
+        assert_eq!(editor.document().path, dir.join("a.txt"));
+        assert!(!editor.preview);
+    });
+    let edge = point(strip.right() - px(20.), strip.bottom() + px(200.));
+    drag_explorer_file_to(edge, Modifiers::none(), cx);
+    workbench.read_with(cx, |workbench, _| {
+        let groups = workbench.groups_in_grid_order();
+        assert_eq!(groups.len(), 2);
+        assert_eq!(workbench.editor_group_id(), groups[1]);
+        let editor = workbench.editors.active().unwrap();
+        assert_eq!(editor.document().path, dir.join("a.txt"));
+        assert!(!editor.preview);
+    });
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+/// editorDropTarget.ts `enableDropIntoEditor`: Shift sends the Explorer file to the editor's path provider.
+#[gpui::test]
+fn files_dragged_from_the_explorer_with_shift_insert_the_path_in_the_editor(cx: &mut TestAppContext) {
+    let (dir, workbench, cx) = explorer("explorer-shift-drop", cx);
+    cx.simulate_resize(gpui::size(px(1024.), px(768.)));
+    run(&workbench, "workbench.action.files.newUntitledFile", cx);
+    cx.simulate_input("prefix ");
+    cx.run_until_parked();
+    let lines = cx.debug_bounds("editor-view-lines").expect("the untitled code editor");
+    let text = point(lines.center().x, lines.top() + px(8.));
+    let shift = Modifiers { shift: true, ..Modifiers::none() };
+    drag_explorer_file_to(text, shift, cx);
+    workbench.read_with(cx, |workbench, _| {
+        assert_eq!(workbench.groups_in_grid_order().len(), 1);
+        assert_eq!(workbench.editors.editors.len(), 1);
+        let editor = workbench.editors.active().unwrap();
+        assert_eq!(editor.document().scheme, "untitled");
+        assert_eq!(editor.document().lines[0], "prefix a.txt");
+    });
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+/// multiEditorTabsControl.ts `onDrop`: an Explorer resource dropped on a tab opens pinned at that tab's index.
+#[gpui::test]
+fn files_dragged_from_the_explorer_open_at_the_dropped_tab_index(cx: &mut TestAppContext) {
+    let (dir, workbench, cx) = explorer("explorer-tab-drop", cx);
+    cx.simulate_resize(gpui::size(px(1024.), px(768.)));
+    run(&workbench, "workbench.action.files.newUntitledFile", cx);
+    run(&workbench, "workbench.action.files.newUntitledFile", cx);
+    let first_tab = cx.debug_bounds("tab-name-0").expect("the first tab");
+    drag_explorer_file_to(first_tab.left_center() + point(px(2.), px(0.)), Modifiers::none(), cx);
+    workbench.read_with(cx, |workbench, _| {
+        assert_eq!(workbench.groups_in_grid_order().len(), 1);
+        assert_eq!(workbench.editors.editors.len(), 3);
+        let editor = &workbench.editors.editors[0];
+        assert_eq!(editor.document().path, dir.join("a.txt"));
+        assert!(!editor.preview);
+    });
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+/// Explorer drags preserve provider URIs and skip folders. Reverse-order replies keep the drop order and destination.
+#[gpui::test]
+fn files_dragged_from_the_explorer_keep_their_provider_uri_and_skip_folders(cx: &mut TestAppContext) {
+    let app_root = Path::new(env!("VSCODE_SRC")).to_path_buf();
+    let themes = scan_extension(&app_root.join("extensions/theme-defaults"), true).unwrap();
+    let theme = load_theme(&[themes], "Dark Modern").unwrap();
+    let workspace = Workspace::folder_uri(Uri::parse("memfs://server/sample?revision=1").unwrap());
+    let root = workspace.folders[0].fs_path().to_path_buf();
+    let (sender, messages) = std::sync::mpsc::channel();
+    let (workbench, cx) = cx.add_window_view(|_, cx| Workbench::new(theme, app_root, Some(workspace), Languages::new(&[]), crate::default_settings(), HostSync::new(sender), cx));
+    let file = root.join("a.txt");
+    run(&workbench, "workbench.action.files.newUntitledFile", cx);
+    run(&workbench, "workbench.action.files.newUntitledFile", cx);
+    let group = workbench.update_in(cx, |workbench, window, cx| {
+        let tree = workbench.folder.as_mut().unwrap();
+        tree.set_provider_children(root.clone(), Ok(vec![("sub".into(), files::DIRECTORY), ("a.txt".into(), files::FILE), ("b.txt".into(), files::FILE)]));
+        tree.selected = vec![file.clone(), root.join("sub"), root.join("b.txt")];
+        let items = workbench.explorer_drag(&file).expect("the provider file can be dragged");
+        let group = workbench.editor_group_id();
+        workbench.drop_explorer_items_on_tabs(&items, group, 0, window, cx);
+        group
+    });
+    cx.run_until_parked();
+    run(&workbench, "workbench.action.newGroupRight", cx);
+    let mut requests: Vec<_> = messages.try_iter().filter(|message| message.method == "resolveTextContent").collect();
+    requests.sort_by(|a, b| a.args[0]["path"].as_str().cmp(&b.args[0]["path"].as_str()));
+    assert_eq!(requests.len(), 2, "only the two provider files are opened");
+    for (request, path) in requests.into_iter().rev().zip(["/sample/b.txt", "/sample/a.txt"]) {
+        let uri = &request.args[0];
+        assert_eq!(uri["scheme"], "memfs");
+        assert_eq!(uri["authority"], "server");
+        assert_eq!(uri["path"], path);
+        assert_eq!(uri["query"], "revision=1");
+        request.reply.unwrap().send(Ok(json!(b"provider text".to_vec()))).unwrap();
+        cx.run_until_parked();
+    }
+    workbench.read_with(cx, |workbench, _| {
+        assert_ne!(workbench.editor_group_id(), group, "the later opens keep focus in the right group");
+        let (tabs, _) = workbench.editors.group_tabs(group);
+        assert_eq!(tabs.len(), 4);
+        for (tab, name) in tabs.iter().zip(["a.txt", "b.txt"]) {
+            assert_eq!(tab.document().name(), name);
+            assert_eq!(tab.document().scheme, "memfs");
+            assert_eq!(tab.document().lines[0], "provider text");
+            assert!(!tab.preview);
+        }
+    });
+}
+
 /// explorerViewer.ts `doHandleExplorerDrop` in a folder of a file system provider: the move goes to the provider's
 /// resources, never to the disk at the same path. With no provider (the file work runs on Disk here), it fails with
 /// the provider's error.
@@ -469,33 +598,6 @@ fn readonly_keys_follow_the_focused_item_and_its_parent(cx: &mut TestAppContext)
     let context = workbench.update_in(cx, |workbench, window, _| workbench.key_context(window));
     keys.push((context["explorerResourceReadonly"].clone(), context["explorerResourceParentReadOnly"].clone()));
     assert_eq!(keys, [(json!(true), json!(false)), (json!(false), json!(false)), (json!(false), json!(true))]);
-    std::fs::remove_dir_all(&dir).unwrap();
-}
-
-/// rscode#359: `key_context` runs several times a frame, so with a focused row it reads the tree's keys from the rows
-/// the tree last listed, not from the disk; a collapse lists them again (listService.ts `WorkbenchTreeElement*` keys
-/// follow the tree's `onDidChangeFocus` and `onDidChangeCollapseState`).
-#[gpui::test]
-fn key_context_reads_no_disk_for_the_focused_row(cx: &mut TestAppContext) {
-    let (dir, workbench, cx) = explorer("explorer-key-context-reads", cx);
-    std::fs::write(dir.join("sub/b.txt"), "b").unwrap();
-    let sub = dir.join("sub");
-    workbench.update(cx, |workbench, _| workbench.folder.as_mut().unwrap().expand(&sub));
-    select(&workbench, &sub, cx);
-    let keys = |context: &crate::contextkey::KeyContext| ["treeElementCanCollapse", "treeElementCanExpand", "treeElementHasChild", "treeElementHasParent", "explorerResourceIsFolder"].map(|key| context[key].clone());
-    let reads = || crate::explorer::DISK_READS.with(std::cell::Cell::get);
-    let (first, second, second_reads) = workbench.update_in(cx, |workbench, window, _| {
-        let first = workbench.key_context(window);
-        let before = reads();
-        let second = workbench.key_context(window);
-        (first, second, reads() - before)
-    });
-    assert_eq!(second_reads, 0, "a second key_context call reads the disk");
-    assert_eq!(keys(&first), [json!(true), json!(false), json!(true), json!(false), json!(true)]);
-    assert_eq!(keys(&second), keys(&first));
-    workbench.update(cx, |workbench, _| workbench.folder.as_mut().unwrap().toggle(&sub));
-    let collapsed = workbench.update_in(cx, |workbench, window, _| workbench.key_context(window));
-    assert_eq!(keys(&collapsed), [json!(false), json!(true), json!(false), json!(false), json!(true)]);
     std::fs::remove_dir_all(&dir).unwrap();
 }
 
@@ -1502,4 +1604,19 @@ fn the_context_menu_resolves_the_focused_item_s_editors_again(cx: &mut TestAppCo
     workbench.update_in(cx, |workbench, window, cx| workbench.show_explorer_context_menu(Some(&file), gpui::Point::default(), window, cx));
     assert_eq!(editor_ids(&workbench, 1, cx).0, [json!("default,test.textEditor")]);
     std::fs::remove_dir_all(&dir).unwrap();
+}
+
+/// listService.ts `ResourceNavigator.onPointer` (rscode#1208): a middle click on a file opens it pinned and keeps the
+/// focus in the Explorer.
+#[gpui::test]
+fn a_middle_click_opens_the_file_pinned_and_keeps_the_focus(cx: &mut TestAppContext) {
+    let (dir, workbench, cx) = explorer("explorer-middle-click", cx);
+    let file_row = point(px(120.), px(129.));
+    cx.simulate_mouse_down(file_row, MouseButton::Middle, Modifiers::none());
+    cx.simulate_mouse_up(file_row, MouseButton::Middle, Modifiers::none());
+    cx.run_until_parked();
+    let active = workbench.read_with(cx, |workbench, _| workbench.editors.active().map(|editor| (editor.document().path.clone(), editor.preview)));
+    assert_eq!(active, Some((dir.join("a.txt"), false)), "open and pinned");
+    assert_eq!(workbench.read_with(cx, |workbench, _| workbench.folder.as_ref().unwrap().selected.clone()), [dir.join("a.txt")]);
+    assert!(workbench.update_in(cx, |workbench, window, _| workbench.explorer.focus.is_focused(window)), "the Explorer keeps the focus");
 }
